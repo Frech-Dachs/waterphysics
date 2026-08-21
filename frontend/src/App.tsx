@@ -17,7 +17,16 @@ import {
   type RapierRigidBody,
 } from '@react-three/rapier'
 import { RigidBodyType } from '@dimforge/rapier3d-compat'
-import { CanvasTexture, DoubleSide, RepeatWrapping, type Group } from 'three'
+import {
+  BoxGeometry,
+  BufferGeometry,
+  CanvasTexture,
+  EquirectangularReflectionMapping,
+  RepeatWrapping,
+  SRGBColorSpace,
+  type Group,
+} from 'three'
+import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js'
 import { PerfHud, PerfProbe, flags, stats } from './perf'
 import './App.css'
 
@@ -31,21 +40,26 @@ const FLOOR_Y = -0.75
 // das im normalen Gebrauch praktisch nie passiert -> fühlt sich unbegrenzt an).
 // Per ?count=N überschreibbar, um die Skalierungsgrenze auszumessen (siehe perf.tsx).
 const PARTICLE_COUNT = flags.count
-const PARTICLE_RADIUS = 0.0675
-// Abmessungen des Tanks: bewusst klein gehalten, damit die begrenzte Tropfenzahl ihn tatsächlich sichtbar füllt
-const TANK_HALF_SIZE = 0.55
-const TANK_HEIGHT = 1
-const TANK_WALL_THICKNESS = 0.04
-// Höhe der Quelle, aus der die Tropfen fallen
-const SOURCE_Y = 0.55
+const PARTICLE_RADIUS = 0.054
+const PARTICLE_STRENGTH = 0.084
+// Abmessungen des selbstgebauten Glas-Aquariums: ein reines Glas-Becken (4 Wände + Bodenplatte),
+// oben offen. Die komplette Höhe muss innerhalb des Marching-Cubes-Felds [-1, 1] liegen,
+// damit auch Wasser direkt über dem Rand noch gerendert wird.
+// Breite fast die volle Feldbreite [-1, 1] -> halbe Innenbreite ~0.86.
+const TANK_INNER_HALF_X = 0.86
+const TANK_INNER_HALF_Z = 0.44
+const TANK_HEIGHT = 0.88
+const GLASS_THICKNESS = 0.035
+// Innenkante der Bodenplatte liegt auf dem Szenen-Boden.
+const TANK_FLOOR_INNER_Y = FLOOR_Y + GLASS_THICKNESS
+const TANK_RIM_Y = FLOOR_Y + TANK_HEIGHT
+// Höhe, auf der die Wassertropfen starten: oberhalb des offenen Randes, damit sie sichtbar von oben hineinfallen.
+const SOURCE_Y = TANK_RIM_Y + 0.5
 // Gruppe 0 = feste Geometrie (Boden/Tank). Gruppe 2 = fallender Strahl (kollidiert nur mit Boden/Tank, nicht untereinander -> kein Verkeilen am Trichter).
 // Gruppe 1 = "Pool" bereits angekommener Tropfen (kollidiert mit Boden/Tank UND untereinander -> Tropfen verwirbeln sich gegenseitig)
 const STATIC_GROUPS = interactionGroups([0], [0, 1, 2])
 const STREAM_GROUPS = interactionGroups([2], [0])
 const POOL_GROUPS = interactionGroups([1], [0, 1])
-
-// Startgeschwindigkeit (nach oben), mit der jeder Tropfen die Quelle verlässt
-const LAUNCH_SPEED = 1.3
 
 // Position, an der ein noch nicht losgelassener Tropfen wartet: weit unter der Szene auf einem Raster.
 // Würden alle Wartenden wie früher im selben 5-cm-Würfel an der Quelle stehen, überlappten sich sämtliche
@@ -163,10 +177,10 @@ function WaterParticles({
       if (body) {
         body.setBodyType(RigidBodyType.Dynamic, true)
         body.setTranslation(
-          { x: (Math.random() - 0.5) * 0.05, y: SOURCE_Y, z: (Math.random() - 0.5) * 0.05 },
+          { x: (Math.random() - 0.5) * 0.02, y: SOURCE_Y, z: (Math.random() - 0.5) * 0.02 },
           true,
         )
-        body.setLinvel({ x: (Math.random() - 0.5) * 0.1, y: LAUNCH_SPEED, z: (Math.random() - 0.5) * 0.1 }, true)
+        body.setLinvel({ x: 0, y: 0, z: 0 }, true)
         body.setLinearDamping(0.05)
         body.setAngularDamping(0.05)
         setCollisionGroups(body, STREAM_GROUPS)
@@ -192,8 +206,10 @@ function WaterParticles({
       // Kugelhaufen stecken -> die Kollisionsauflösung würde ihn (und Nachbarn) explosionsartig wegschleudern.
       if (!joinedPool.current[i]) {
         const pos = body.translation()
-        const withinTank = Math.abs(pos.x) < TANK_HALF_SIZE && Math.abs(pos.z) < TANK_HALF_SIZE
-        if (withinTank && pos.y < FLOOR_Y + PARTICLE_RADIUS * 3) {
+        // etwas kleiner als die echte Wand, damit der Wechsel sicher innerhalb des Beckens passiert
+        const withinTank =
+          Math.abs(pos.x) < TANK_INNER_HALF_X - 0.04 && Math.abs(pos.z) < TANK_INNER_HALF_Z - 0.04
+        if (withinTank && pos.y < TANK_FLOOR_INNER_Y + PARTICLE_RADIUS * 3) {
           // Geschwindigkeit vor dem Wechsel nur leicht kappen (statt stark abzubremsen) -> wirkt flüssiger, weniger zähflüssig
           const vel = body.linvel()
           body.setLinvel({ x: vel.x * 0.6, y: Math.min(vel.y, 0) * 0.6, z: vel.z * 0.6 }, true)
@@ -256,8 +272,7 @@ function WaterSurface({ ballRefs }: { ballRefs: MutableRefObject<(Group | null)[
           ref={(el) => {
             ballRefs.current[i] = el
           }}
-          // Einflussradius passend zu den jetzt etwas größeren Tropfen (0.9x der ursprünglichen Größe) nachgezogen
-          strength={0.105}
+          strength={PARTICLE_STRENGTH}
           subtract={4.7}
         />
       ))}
@@ -293,8 +308,65 @@ function WaterSurface({ ballRefs }: { ballRefs: MutableRefObject<(Group | null)[
   )
 }
 
-// Boden + Tank als ein einziger fester (unbeweglicher) Rigidbody mit mehreren Kollisionsformen
+// Boden + Tank als ein einziger fester (unbeweglicher) Rigidbody mit mehreren Kollisionsformen.
+// Der Tank ist komplett aus Glas: 4 Wände + Bodenplatte als Box-Geometrien, oben offen.
+// Die gleichen Maße treiben sowohl die sichtbaren Glas-Paneele als auch die Collider ->
+// Wasser wird von den Wänden gehalten und kann über den offenen Rand überlaufen.
+
+// Glas-Material als eigene Komponente, damit sich der Parent nicht bei jeder internen
+// Buffer-Aktualisierung neu-rendert. Eine gemeinsame Instanz (attach) wird von allen Paneelen geteilt.
+function GlassMaterial() {
+  return (
+    <MeshTransmissionMaterial
+      color="#f5faf9"
+      roughness={0.002}
+      metalness={0}
+      transmission={1}
+      thickness={GLASS_THICKNESS * 0.6}
+      ior={1.52}
+      attenuationColor="#d3eee5"
+      attenuationDistance={5}
+      clearcoat={1}
+      clearcoatRoughness={0.02}
+      envMapIntensity={1.2}
+      distortion={0}
+      distortionScale={0}
+      temporalDistortion={0}
+      chromaticAberration={0}
+      samples={flags.samples}
+      resolution={flags.mtres}
+    />
+  )
+}
+
 function Tank() {
+  const t = GLASS_THICKNESS
+  const wallHeight = TANK_HEIGHT - GLASS_THICKNESS // Wände stehen auf der Bodenplatte
+  const wallCenterY = TANK_FLOOR_INNER_Y + wallHeight / 2
+  const floorCenterY = FLOOR_Y + GLASS_THICKNESS / 2
+  const wallOuterX = TANK_INNER_HALF_X + t
+  const wallOuterZ = TANK_INNER_HALF_Z + t
+
+  // Alle Glas-Paneele (Bodenplatte + 4 Wände) zu EINER Geometrie verschmelzen -> das teure
+  // Transmission-Material wird nur einmal (ein einziger Buffer-Pass) statt fünfmal pro Frame gerendert.
+  const glassGeometry = useMemo(() => {
+    const box = (w: number, h: number, d: number, x: number, y: number, z: number) => {
+      const g = new BoxGeometry(w, h, d)
+      g.translate(x, y, z)
+      return g
+    }
+    const parts = [
+      box(wallOuterX * 2, t, wallOuterZ * 2, 0, floorCenterY, 0), // Bodenplatte
+      box(t, wallHeight, wallOuterZ * 2, -(TANK_INNER_HALF_X + t / 2), wallCenterY, 0),
+      box(t, wallHeight, wallOuterZ * 2, TANK_INNER_HALF_X + t / 2, wallCenterY, 0),
+      box(wallOuterX * 2, wallHeight, t, 0, wallCenterY, -(TANK_INNER_HALF_Z + t / 2)),
+      box(wallOuterX * 2, wallHeight, t, 0, wallCenterY, TANK_INNER_HALF_Z + t / 2),
+    ]
+    const merged = mergeGeometries(parts, false)
+    parts.forEach((p) => p.dispose())
+    return merged as BufferGeometry
+  }, [t, wallHeight, wallCenterY, floorCenterY, wallOuterX, wallOuterZ])
+
   // Karo-Textur für den Boden: nur so wird die Lichtbrechung durch das Wasser überhaupt sichtbar/erkennbar
   const checkerTexture = useMemo(() => {
     const canvas = document.createElement('canvas')
@@ -316,86 +388,30 @@ function Tank() {
     <RigidBody type="fixed" colliders={false}>
       {/* Boden der ganzen Szene */}
       <CuboidCollider args={[4, 0.05, 4]} position={[0, FLOOR_Y - 0.05, 0]} collisionGroups={STATIC_GROUPS} />
-      {/* Die vier Seitenwände bilden zusammen einen offenen Tank, in dem sich Tropfen sammeln können */}
+
+      {/* Tank-Collider: Bodenplatte + 4 Wände (oben offen) */}
       <CuboidCollider
-        args={[TANK_WALL_THICKNESS, TANK_HEIGHT / 2, TANK_HALF_SIZE]}
-        position={[TANK_HALF_SIZE, FLOOR_Y + TANK_HEIGHT / 2, 0]}
+        args={[wallOuterX, t / 2, wallOuterZ]}
+        position={[0, floorCenterY, 0]}
         collisionGroups={STATIC_GROUPS}
       />
-      <CuboidCollider
-        args={[TANK_WALL_THICKNESS, TANK_HEIGHT / 2, TANK_HALF_SIZE]}
-        position={[-TANK_HALF_SIZE, FLOOR_Y + TANK_HEIGHT / 2, 0]}
-        collisionGroups={STATIC_GROUPS}
-      />
-      <CuboidCollider
-        args={[TANK_HALF_SIZE, TANK_HEIGHT / 2, TANK_WALL_THICKNESS]}
-        position={[0, FLOOR_Y + TANK_HEIGHT / 2, TANK_HALF_SIZE]}
-        collisionGroups={STATIC_GROUPS}
-      />
-      <CuboidCollider
-        args={[TANK_HALF_SIZE, TANK_HEIGHT / 2, TANK_WALL_THICKNESS]}
-        position={[0, FLOOR_Y + TANK_HEIGHT / 2, -TANK_HALF_SIZE]}
-        collisionGroups={STATIC_GROUPS}
-      />
+      <CuboidCollider args={[t / 2, wallHeight / 2, wallOuterZ]} position={[-(TANK_INNER_HALF_X + t / 2), wallCenterY, 0]} collisionGroups={STATIC_GROUPS} />
+      <CuboidCollider args={[t / 2, wallHeight / 2, wallOuterZ]} position={[TANK_INNER_HALF_X + t / 2, wallCenterY, 0]} collisionGroups={STATIC_GROUPS} />
+      <CuboidCollider args={[wallOuterX, wallHeight / 2, t / 2]} position={[0, wallCenterY, -(TANK_INNER_HALF_Z + t / 2)]} collisionGroups={STATIC_GROUPS} />
+      <CuboidCollider args={[wallOuterX, wallHeight / 2, t / 2]} position={[0, wallCenterY, TANK_INNER_HALF_Z + t / 2]} collisionGroups={STATIC_GROUPS} />
 
       {/* Sichtbarer Boden: Karomuster, damit die Brechung/Verzerrung durch das Wasser sichtbar wird */}
       <mesh rotation-x={-Math.PI / 2} position={[0, FLOOR_Y, 0]}>
         <circleGeometry args={[4, 64]} />
         <meshStandardMaterial map={checkerTexture} roughness={0.4} metalness={0.3} />
       </mesh>
-      {/* Sichtbare Glaswände: vier dünne Flächen statt einer massiven Box -> der Tankinnenraum bleibt frei einsehbar,
-          Tropfen verschwinden nicht im Nebel. Jede davon ist transmissiv und kostet einen extra Render-Pass -> per ?glass=0 abschaltbar. */}
+
+      {/* Sichtbares Glas: eine einzige verschmolzene Geometrie (Bodenplatte + 4 Wände), oben offen.
+          Dieselben Maße wie die Collider. Ein Mesh -> nur ein Transmission-Pass. */}
       {flags.glass && (
-        <>
-          <mesh position={[TANK_HALF_SIZE, FLOOR_Y + TANK_HEIGHT / 2, 0]} rotation-y={Math.PI / 2}>
-            <planeGeometry args={[TANK_HALF_SIZE * 2, TANK_HEIGHT]} />
-            <meshPhysicalMaterial
-              color="#dff2ff"
-              roughness={0.02}
-              transmission={0.9}
-              ior={1.5}
-              transparent
-              opacity={0.25}
-              side={DoubleSide}
-            />
-          </mesh>
-          <mesh position={[-TANK_HALF_SIZE, FLOOR_Y + TANK_HEIGHT / 2, 0]} rotation-y={Math.PI / 2}>
-            <planeGeometry args={[TANK_HALF_SIZE * 2, TANK_HEIGHT]} />
-            <meshPhysicalMaterial
-              color="#dff2ff"
-              roughness={0.02}
-              transmission={0.9}
-              ior={1.5}
-              transparent
-              opacity={0.25}
-              side={DoubleSide}
-            />
-          </mesh>
-          <mesh position={[0, FLOOR_Y + TANK_HEIGHT / 2, TANK_HALF_SIZE]}>
-            <planeGeometry args={[TANK_HALF_SIZE * 2, TANK_HEIGHT]} />
-            <meshPhysicalMaterial
-              color="#dff2ff"
-              roughness={0.02}
-              transmission={0.9}
-              ior={1.5}
-              transparent
-              opacity={0.25}
-              side={DoubleSide}
-            />
-          </mesh>
-          <mesh position={[0, FLOOR_Y + TANK_HEIGHT / 2, -TANK_HALF_SIZE]}>
-            <planeGeometry args={[TANK_HALF_SIZE * 2, TANK_HEIGHT]} />
-            <meshPhysicalMaterial
-              color="#dff2ff"
-              roughness={0.02}
-              transmission={0.9}
-              ior={1.5}
-              transparent
-              opacity={0.25}
-              side={DoubleSide}
-            />
-          </mesh>
-        </>
+        <mesh geometry={glassGeometry}>
+          <GlassMaterial />
+        </mesh>
       )}
     </RigidBody>
   )
@@ -419,6 +435,50 @@ function makeGradientTexture(top: string, bottom: string) {
   return new CanvasTexture(canvas)
 }
 
+function makeSkyBackgroundTexture() {
+  const canvas = document.createElement('canvas')
+  canvas.width = 1024
+  canvas.height = 512
+  const ctx = canvas.getContext('2d')!
+
+  const sky = ctx.createLinearGradient(0, 0, 0, canvas.height)
+  sky.addColorStop(0, '#62a9d3')
+  sky.addColorStop(0.55, '#b9dbea')
+  sky.addColorStop(1, '#eef4f1')
+  ctx.fillStyle = sky
+  ctx.fillRect(0, 0, canvas.width, canvas.height)
+
+  const paintCloud = (x: number, y: number, width: number, opacity: number) => {
+    ctx.save()
+    ctx.filter = 'blur(18px)'
+    ctx.fillStyle = `rgba(252, 254, 254, ${opacity})`
+    ctx.beginPath()
+    ctx.ellipse(x, y + width * 0.04, width * 0.48, width * 0.12, 0, 0, Math.PI * 2)
+    ctx.ellipse(x - width * 0.22, y, width * 0.25, width * 0.14, -0.08, 0, Math.PI * 2)
+    ctx.ellipse(x + width * 0.2, y - width * 0.02, width * 0.3, width * 0.17, 0.08, 0, Math.PI * 2)
+    ctx.ellipse(x, y - width * 0.08, width * 0.25, width * 0.19, 0, 0, Math.PI * 2)
+    ctx.fill()
+    ctx.restore()
+  }
+
+  ;[
+    [80, 190, 310, 0.78],
+    [470, 135, 225, 0.48],
+    [850, 205, 350, 0.82],
+  ].forEach(([x, y, width, opacity]) => paintCloud(x, y, width, opacity))
+
+  const horizonHaze = ctx.createLinearGradient(0, 330, 0, canvas.height)
+  horizonHaze.addColorStop(0, 'rgba(255, 255, 255, 0)')
+  horizonHaze.addColorStop(1, 'rgba(255, 247, 225, 0.36)')
+  ctx.fillStyle = horizonHaze
+  ctx.fillRect(0, 330, canvas.width, canvas.height - 330)
+
+  const texture = new CanvasTexture(canvas)
+  texture.colorSpace = SRGBColorSpace
+  texture.mapping = EquirectangularReflectionMapping
+  return texture
+}
+
 function App() {
   // Geteiltes Array: jeder Physik-Tropfen schreibt seine Position in den passenden Metaball
   const ballRefs = useRef<(Group | null)[]>([])
@@ -430,6 +490,7 @@ function App() {
   const skyTexture = useMemo(() => makeGradientTexture('#bfe4ff', '#f3fbff'), [])
   const coolWallTexture = useMemo(() => makeGradientTexture('#d8f0ff', '#6fa8d8'), [])
   const warmWallTexture = useMemo(() => makeGradientTexture('#ffe9c7', '#ff9f6b'), [])
+  const skyBackgroundTexture = useMemo(() => makeSkyBackgroundTexture(), [])
 
   // Verbindet sich mit dem Steuerungs-Server und wandelt eingehende Nachrichten in Befehle um:
   // {"count": number, "speed": number} -> "count" neue Tropfen, mit "speed" Tropfen/Sekunde eingegossen; {"clear": true} -> alles zurücksetzen
@@ -488,12 +549,14 @@ function App() {
   return (
     <>
       <PerfHud />
-      {/* Die Canvas füllt den ganzen Bildschirm und enthält unsere 3D-Szene; Kamera nah dran, da die Szene jetzt klein ist */}
-      <Canvas camera={{ position: [0, 0.05, 2.3] }} dpr={flags.dpr} gl={{ toneMappingExposure: 1.15 }}>
+      {/* Die Canvas füllt den ganzen Bildschirm und enthält unsere 3D-Szene; Kamera leicht erhöht,
+          damit man durch den offenen Deckel ins Becken hineinsehen kann */}
+      <Canvas camera={{ position: [0, 0.9, 2.7] }} dpr={flags.dpr} gl={{ toneMappingExposure: 1.15 }}>
         {/* Muss das erste Kind sein, damit sein useFrame vor Physik und MarchingCubes läuft */}
         <PerfProbe />
-        {/* Ein heller Hintergrund statt dunklem Navy -> das Wasser wirkt transparenter, weil mehr Licht durchscheint */}
-        <color attach="background" args={['#dceefa']} />
+        {/* Sichtbarer Himmel mit weichen Wolkenbänken und warmem Horizont; die separate Environment-Map
+            unten bleibt für kontrollierte Reflexionen auf Wasser und Glas zuständig. */}
+        <primitive attach="background" object={skyBackgroundTexture} />
         {/* Studio-Rig: weiches Grundlicht, kühles Hauptlicht und warme Kantenlichter geben dem Wasser
             eine klare Silhouette, ohne die durchsichtigen Bereiche flach weiß auszuleuchten. */}
         <ambientLight color="#cde8ff" intensity={0.55} />

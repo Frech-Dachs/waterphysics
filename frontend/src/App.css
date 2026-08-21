@@ -8,8 +8,11 @@ body,
   height: 100vh;
   max-width: none;
   border: none;
-  @media (max-width: 1024px) {
-    height: 48px;
+}
+
+@media (max-width: 600px) {
+  .perf-hud {
+    display: none;
   }
 }
 

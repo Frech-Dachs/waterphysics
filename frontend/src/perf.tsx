@@ -36,8 +36,8 @@ export const flags = {
   mat: (params.get('mat') ?? 'transmission') as 'transmission' | 'phys' | 'basic',
   /** MeshTransmissionMaterial rendert die Szene `samples` mal pro Frame zusätzlich in einen Buffer. */
   samples: Math.max(1, Math.round(num('samples', 6))),
-  /** Auflösung dieses Buffers. */
-  mtres: Math.max(64, Math.round(num('mtres', 512))),
+  /** Auflösung dieses Buffers. Höher = schärfere Brechung (kein Pixel-Matsch beim Zoomen), aber teurer. */
+  mtres: Math.max(64, Math.round(num('mtres', 1024))),
   physics: bool('physics', true),
   surface: bool('surface', true),
   glass: bool('glass', true),
@@ -171,6 +171,7 @@ export function PerfHud() {
 
   return (
     <div
+      className="perf-hud"
       style={{
         position: 'fixed',
         top: 8,
